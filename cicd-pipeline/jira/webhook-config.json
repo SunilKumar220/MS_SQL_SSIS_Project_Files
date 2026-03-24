@@ -1,0 +1,67 @@
+{
+  "webhooks": [
+    {
+      "name": "Jenkins SQL Deployment Trigger",
+      "description": "Fires when a SQL Deployment Request ticket reaches 'Approved' status, triggering the Jenkins deployment pipeline.",
+      "url": "https://your-jenkins-server.com/generic-webhook-trigger/invoke?token=SQL_DEPLOY_TOKEN",
+      "events": ["jira:issue_updated"],
+      "filters": {
+        "issue_type": "SQL Deployment Request",
+        "status_changed_to": "Approved"
+      },
+      "jqlFilter": "project = SQLDEP AND status CHANGED TO 'Approved'",
+      "payload": {
+        "jira_ticket_id": "${issue.key}",
+        "sql_script_path": "${issue.fields.customfield_SQL_Script_Path}",
+        "target_env": "${issue.fields.customfield_Target_Environment}",
+        "git_branch": "${issue.fields.customfield_Git_Branch}",
+        "rollback_script_path": "${issue.fields.customfield_Rollback_Script_Path}",
+        "reporter": "${issue.fields.reporter.displayName}",
+        "summary": "${issue.fields.summary}"
+      },
+      "excludeBody": false,
+      "httpMethod": "POST",
+      "headers": {
+        "Content-Type": "application/json"
+      }
+    }
+  ],
+  "jenkinsConfiguration": {
+    "pluginRequired": "Generic Webhook Trigger Plugin",
+    "jobConfiguration": {
+      "description": "Configure the Jenkins job to receive webhooks from Jira",
+      "steps": [
+        "1. Install 'Generic Webhook Trigger Plugin' in Jenkins",
+        "2. Create a new Pipeline job named 'sql-deployment-pipeline'",
+        "3. Under 'Build Triggers', enable 'Generic Webhook Trigger'",
+        "4. Set the token to 'SQL_DEPLOY_TOKEN' (must match the webhook URL above)",
+        "5. Configure parameter mappings from the webhook JSON payload:",
+        "   - JIRA_TICKET_ID:      $.jira_ticket_id",
+        "   - SQL_SCRIPT_PATH:     $.sql_script_path",
+        "   - TARGET_ENV:          $.target_env",
+        "   - GIT_BRANCH:          $.git_branch",
+        "   - ROLLBACK_SCRIPT_PATH: $.rollback_script_path",
+        "6. Under 'Pipeline', select 'Pipeline script from SCM'",
+        "7. Set SCM to Git, point to the repo, and set script path to 'cicd-pipeline/jenkins/Jenkinsfile'"
+      ]
+    }
+  },
+  "jiraSetup": {
+    "steps": [
+      "1. Go to Jira Admin > System > WebHooks",
+      "2. Click 'Create a WebHook'",
+      "3. Name: 'Jenkins SQL Deployment Trigger'",
+      "4. URL: https://your-jenkins-server.com/generic-webhook-trigger/invoke?token=SQL_DEPLOY_TOKEN",
+      "5. Events: Select 'Issue > Updated'",
+      "6. JQL Filter: project = SQLDEP AND status CHANGED TO 'Approved'",
+      "7. Ensure 'Exclude body' is unchecked",
+      "8. Save and test with a sample ticket"
+    ],
+    "securityNotes": [
+      "Use HTTPS for the webhook URL",
+      "Store the webhook token in Jenkins credentials, not in plain text",
+      "Restrict the Jira webhook to only fire for the specific project and status",
+      "Consider IP whitelisting between Jira and Jenkins servers"
+    ]
+  }
+}

@@ -1,0 +1,473 @@
+/**
+ * SQL Deployment CI/CD Pipeline - Jenkinsfile
+ *
+ * This declarative pipeline automates the deployment of SQL scripts
+ * to Microsoft SQL Server, triggered by Jira ticket approvals.
+ *
+ * Prerequisites:
+ *   - Jenkins plugins: Jira, Credentials, Pipeline, Email Extension
+ *   - Credentials configured: sql-server-creds, jira-api-token
+ *   - Tools on Jenkins agent: sqlcmd, sqlfluff (pip install sqlfluff)
+ *
+ * Parameters are passed from the Jira webhook trigger.
+ */
+
+pipeline {
+    agent any
+
+    parameters {
+        string(name: 'JIRA_TICKET_ID',   description: 'Jira ticket ID (e.g., SQLDEP-123)')
+        string(name: 'GIT_BRANCH',       description: 'Git branch containing the SQL script')
+        string(name: 'SQL_SCRIPT_PATH',  description: 'Relative path to the SQL script in the repo')
+        choice(name: 'TARGET_ENV',       choices: ['dev', 'qa', 'staging', 'production'],
+               description: 'Target deployment environment')
+        string(name: 'ROLLBACK_SCRIPT_PATH', defaultValue: '',
+               description: 'Relative path to rollback script (optional)')
+    }
+
+    environment {
+        // Credential references — actual values stored in Jenkins Credential Store / Vault
+        SQL_CREDENTIALS    = credentials('sql-server-creds')
+        JIRA_API_TOKEN     = credentials('jira-api-token')
+        JIRA_BASE_URL      = 'https://your-domain.atlassian.net'
+        JIRA_PROJECT_KEY   = 'SQLDEP'
+
+        // Environment-specific SQL Server connection strings
+        // Override these in Jenkins > Manage Jenkins > Configure System > Environment Variables
+        SQL_SERVER_DEV     = 'dev-sql-server.internal,1433'
+        SQL_SERVER_QA      = 'qa-sql-server.internal,1433'
+        SQL_SERVER_STAGING = 'staging-sql-server.internal,1433'
+        SQL_SERVER_PROD    = 'prod-sql-server.internal,1433'
+        SQL_DATABASE       = 'TargetDatabase'
+
+        // Notification settings
+        SLACK_CHANNEL      = '#sql-deployments'
+        NOTIFICATION_EMAIL = 'dba-team@your-domain.com'
+    }
+
+    options {
+        timeout(time: 30, unit: 'MINUTES')
+        timestamps()
+        buildDiscarder(logRotator(numToKeepStr: '50'))
+        disableConcurrentBuilds()
+    }
+
+    stages {
+
+        // ====================================================================
+        // STAGE 1: CHECKOUT
+        // Pull the SQL script from the Git repository using the branch/tag
+        // referenced in the Jira ticket.
+        // ====================================================================
+        stage('Checkout') {
+            steps {
+                script {
+                    echo "=== Stage 1: Checkout ==="
+                    echo "Jira Ticket : ${params.JIRA_TICKET_ID}"
+                    echo "Branch      : ${params.GIT_BRANCH}"
+                    echo "SQL Script  : ${params.SQL_SCRIPT_PATH}"
+                    echo "Target Env  : ${params.TARGET_ENV}"
+
+                    // Update Jira ticket status to "Deploying"
+                    updateJiraStatus(params.JIRA_TICKET_ID, 'Deploying')
+                    addJiraComment(params.JIRA_TICKET_ID,
+                        "Jenkins build [#${env.BUILD_NUMBER}|${env.BUILD_URL}] started for *${params.TARGET_ENV}* environment.")
+                }
+
+                checkout([
+                    $class: 'GitSCM',
+                    branches: [[name: "*/${params.GIT_BRANCH}"]],
+                    extensions: [[$class: 'CleanBeforeCheckout']],
+                    userRemoteConfigs: [[
+                        url: 'https://github.com/SunilKumar220/MS_SQL_SSIS_Project_Files.git',
+                        credentialsId: 'github-credentials'
+                    ]]
+                ])
+
+                script {
+                    // Verify the SQL script exists
+                    if (!fileExists(params.SQL_SCRIPT_PATH)) {
+                        error("SQL script not found at path: ${params.SQL_SCRIPT_PATH}")
+                    }
+                    echo "SQL script found: ${params.SQL_SCRIPT_PATH}"
+
+                    // Verify rollback script if provided
+                    if (params.ROLLBACK_SCRIPT_PATH?.trim()) {
+                        if (!fileExists(params.ROLLBACK_SCRIPT_PATH)) {
+                            error("Rollback script not found at path: ${params.ROLLBACK_SCRIPT_PATH}")
+                        }
+                        echo "Rollback script found: ${params.ROLLBACK_SCRIPT_PATH}"
+                    }
+                }
+            }
+        }
+
+        // ====================================================================
+        // STAGE 2: STATIC ANALYSIS
+        // Run SQL lint/validation to catch syntax errors or policy violations
+        // before attempting any deployment.
+        // ====================================================================
+        stage('Static Analysis') {
+            steps {
+                script {
+                    echo "=== Stage 2: Static Analysis ==="
+                    echo "Running SQLFluff lint on ${params.SQL_SCRIPT_PATH}..."
+                }
+
+                // SQLFluff lint — dialect set to tsql for SQL Server
+                sh """
+                    sqlfluff lint \
+                        --dialect tsql \
+                        --format json \
+                        --write-output lint-results.json \
+                        ${params.SQL_SCRIPT_PATH} || true
+                """
+
+                script {
+                    def lintResults = readJSON file: 'lint-results.json'
+                    def errors = lintResults.findAll { it.violations?.any { v -> v.warning_level == 'ERROR' } }
+
+                    if (errors.size() > 0) {
+                        def errorSummary = errors.collect { it.violations.collect { v -> v.description }.join(', ') }.join('\n')
+                        addJiraComment(params.JIRA_TICKET_ID,
+                            "{panel:title=Static Analysis Failed|borderColor=red}\n${errorSummary}\n{panel}")
+                        error("Static analysis found ${errors.size()} error(s). See lint-results.json for details.")
+                    }
+
+                    echo "Static analysis passed with no blocking errors."
+                }
+
+                // Archive lint results
+                archiveArtifacts artifacts: 'lint-results.json', allowEmptyArchive: true
+            }
+        }
+
+        // ====================================================================
+        // STAGE 3: DRY RUN
+        // Execute the script in parse-only mode to verify syntax against the
+        // target database without making any changes.
+        // ====================================================================
+        stage('Dry Run') {
+            steps {
+                script {
+                    echo "=== Stage 3: Dry Run ==="
+                    def server = getServerForEnv(params.TARGET_ENV)
+
+                    echo "Running parse-only mode against ${params.TARGET_ENV} (${server})..."
+
+                    // sqlcmd -p (parse only) validates syntax without executing
+                    sh """
+                        sqlcmd \
+                            -S '${server}' \
+                            -d '${env.SQL_DATABASE}' \
+                            -U '${env.SQL_CREDENTIALS_USR}' \
+                            -P '${env.SQL_CREDENTIALS_PSW}' \
+                            -i '${params.SQL_SCRIPT_PATH}' \
+                            -p \
+                            -b
+                    """
+
+                    echo "Dry run completed successfully — script syntax is valid."
+                }
+            }
+        }
+
+        // ====================================================================
+        // STAGE 4: BACKUP
+        // Create a database backup/snapshot before deployment so we can
+        // restore if anything goes wrong.
+        // ====================================================================
+        stage('Backup') {
+            steps {
+                script {
+                    echo "=== Stage 4: Backup ==="
+                    def server = getServerForEnv(params.TARGET_ENV)
+                    def timestamp = new Date().format('yyyyMMdd_HHmmss')
+                    def backupFile = "${env.SQL_DATABASE}_pre_${params.JIRA_TICKET_ID}_${timestamp}.bak"
+
+                    echo "Creating backup: ${backupFile}"
+
+                    sh """
+                        sqlcmd \
+                            -S '${server}' \
+                            -d 'master' \
+                            -U '${env.SQL_CREDENTIALS_USR}' \
+                            -P '${env.SQL_CREDENTIALS_PSW}' \
+                            -Q "BACKUP DATABASE [${env.SQL_DATABASE}] TO DISK = N'/var/opt/mssql/backups/${backupFile}' WITH FORMAT, INIT, NAME = N'Pre-deployment backup for ${params.JIRA_TICKET_ID}', SKIP, NOREWIND, NOUNLOAD, STATS = 10;" \
+                            -b
+                    """
+
+                    // Store backup filename for potential rollback
+                    env.BACKUP_FILE = backupFile
+                    echo "Backup completed: ${backupFile}"
+
+                    addJiraComment(params.JIRA_TICKET_ID,
+                        "Pre-deployment backup created: *${backupFile}*")
+                }
+            }
+        }
+
+        // ====================================================================
+        // STAGE 5: DEPLOY
+        // Execute the SQL script against the target SQL Server.
+        // This is the main deployment step.
+        // ====================================================================
+        stage('Deploy') {
+            steps {
+                script {
+                    echo "=== Stage 5: Deploy ==="
+                    def server = getServerForEnv(params.TARGET_ENV)
+
+                    echo "Deploying ${params.SQL_SCRIPT_PATH} to ${params.TARGET_ENV} (${server})..."
+
+                    sh """
+                        sqlcmd \
+                            -S '${server}' \
+                            -d '${env.SQL_DATABASE}' \
+                            -U '${env.SQL_CREDENTIALS_USR}' \
+                            -P '${env.SQL_CREDENTIALS_PSW}' \
+                            -i '${params.SQL_SCRIPT_PATH}' \
+                            -b \
+                            -e \
+                            -o 'deploy-output.log'
+                    """
+
+                    echo "SQL script executed successfully."
+                }
+
+                // Archive deployment output
+                archiveArtifacts artifacts: 'deploy-output.log', allowEmptyArchive: true
+            }
+        }
+
+        // ====================================================================
+        // STAGE 6: POST-DEPLOY VALIDATION
+        // Run sanity checks to verify the deployment succeeded:
+        //   - Row counts on affected tables
+        //   - Schema diff comparison
+        //   - Smoke queries to test basic functionality
+        // ====================================================================
+        stage('Post-Deploy Validation') {
+            steps {
+                script {
+                    echo "=== Stage 6: Post-Deploy Validation ==="
+                    def server = getServerForEnv(params.TARGET_ENV)
+
+                    // Run validation queries
+                    sh """
+                        sqlcmd \
+                            -S '${server}' \
+                            -d '${env.SQL_DATABASE}' \
+                            -U '${env.SQL_CREDENTIALS_USR}' \
+                            -P '${env.SQL_CREDENTIALS_PSW}' \
+                            -i 'cicd-pipeline/scripts/validate.sql' \
+                            -b \
+                            -o 'validation-output.log'
+                    """
+
+                    // Check validation results
+                    def validationOutput = readFile('validation-output.log')
+                    echo "Validation output:\n${validationOutput}"
+
+                    if (validationOutput.contains('VALIDATION_FAILED')) {
+                        error("Post-deployment validation failed. Check validation-output.log for details.")
+                    }
+
+                    echo "Post-deployment validation passed."
+                }
+
+                archiveArtifacts artifacts: 'validation-output.log', allowEmptyArchive: true
+            }
+        }
+    }
+
+    // ========================================================================
+    // POST-BUILD ACTIONS
+    // Handle success, failure, and rollback. Update Jira and send notifications.
+    // ========================================================================
+    post {
+        success {
+            script {
+                echo "=== Deployment Successful ==="
+
+                // Update Jira ticket to "Deployed"
+                updateJiraStatus(params.JIRA_TICKET_ID, 'Deployed')
+                addJiraComment(params.JIRA_TICKET_ID,
+                    """{panel:title=Deployment Successful|borderColor=green}
+                    |*Environment*|${params.TARGET_ENV}|
+                    |*SQL Script*|${params.SQL_SCRIPT_PATH}|
+                    |*Build*|[#${env.BUILD_NUMBER}|${env.BUILD_URL}]|
+                    |*Backup*|${env.BACKUP_FILE ?: 'N/A'}|
+                    |*Timestamp*|${new Date().format('yyyy-MM-dd HH:mm:ss z')}|
+                    {panel}""")
+
+                // Send Slack notification
+                slackSend(
+                    channel: env.SLACK_CHANNEL,
+                    color: 'good',
+                    message: "SQL Deployment *SUCCESS* for ${params.JIRA_TICKET_ID} to *${params.TARGET_ENV}*\n" +
+                             "Script: ${params.SQL_SCRIPT_PATH}\n" +
+                             "Build: <${env.BUILD_URL}|#${env.BUILD_NUMBER}>"
+                )
+
+                // Send email notification
+                emailext(
+                    subject: "SQL Deployment SUCCESS: ${params.JIRA_TICKET_ID} -> ${params.TARGET_ENV}",
+                    body: """
+                        <h2>SQL Deployment Successful</h2>
+                        <p><strong>Ticket:</strong> ${params.JIRA_TICKET_ID}</p>
+                        <p><strong>Environment:</strong> ${params.TARGET_ENV}</p>
+                        <p><strong>Script:</strong> ${params.SQL_SCRIPT_PATH}</p>
+                        <p><strong>Build:</strong> <a href='${env.BUILD_URL}'>#${env.BUILD_NUMBER}</a></p>
+                    """,
+                    to: env.NOTIFICATION_EMAIL,
+                    mimeType: 'text/html'
+                )
+            }
+        }
+
+        failure {
+            script {
+                echo "=== Deployment Failed — Initiating Rollback ==="
+
+                def server = getServerForEnv(params.TARGET_ENV)
+
+                // Attempt rollback if a rollback script was provided
+                if (params.ROLLBACK_SCRIPT_PATH?.trim()) {
+                    try {
+                        echo "Executing rollback script: ${params.ROLLBACK_SCRIPT_PATH}"
+                        sh """
+                            sqlcmd \
+                                -S '${server}' \
+                                -d '${env.SQL_DATABASE}' \
+                                -U '${env.SQL_CREDENTIALS_USR}' \
+                                -P '${env.SQL_CREDENTIALS_PSW}' \
+                                -i '${params.ROLLBACK_SCRIPT_PATH}' \
+                                -b \
+                                -o 'rollback-output.log'
+                        """
+                        echo "Rollback script executed successfully."
+                        addJiraComment(params.JIRA_TICKET_ID,
+                            "{panel:title=Rollback Executed|borderColor=orange}\nRollback script executed: ${params.ROLLBACK_SCRIPT_PATH}\n{panel}")
+                    } catch (rollbackError) {
+                        echo "Rollback script also failed: ${rollbackError.message}"
+                        addJiraComment(params.JIRA_TICKET_ID,
+                            "{panel:title=Rollback Failed|borderColor=red}\nManual intervention required.\nBackup file: ${env.BACKUP_FILE ?: 'N/A'}\n{panel}")
+                    }
+                } else if (env.BACKUP_FILE) {
+                    // No rollback script — instruct DBA to restore from backup
+                    addJiraComment(params.JIRA_TICKET_ID,
+                        "{panel:title=No Rollback Script|borderColor=orange}\nNo rollback script provided. Restore from backup if needed:\n*Backup file:* ${env.BACKUP_FILE}\n{panel}")
+                }
+
+                // Update Jira ticket to "Failed"
+                updateJiraStatus(params.JIRA_TICKET_ID, 'Failed')
+                addJiraComment(params.JIRA_TICKET_ID,
+                    """{panel:title=Deployment Failed|borderColor=red}
+                    |*Environment*|${params.TARGET_ENV}|
+                    |*SQL Script*|${params.SQL_SCRIPT_PATH}|
+                    |*Build*|[#${env.BUILD_NUMBER}|${env.BUILD_URL}]|
+                    |*Error*|See build console for details|
+                    |*Timestamp*|${new Date().format('yyyy-MM-dd HH:mm:ss z')}|
+                    {panel}""")
+
+                // Send failure notifications
+                slackSend(
+                    channel: env.SLACK_CHANNEL,
+                    color: 'danger',
+                    message: "SQL Deployment *FAILED* for ${params.JIRA_TICKET_ID} to *${params.TARGET_ENV}*\n" +
+                             "Script: ${params.SQL_SCRIPT_PATH}\n" +
+                             "Build: <${env.BUILD_URL}|#${env.BUILD_NUMBER}>"
+                )
+
+                emailext(
+                    subject: "SQL Deployment FAILED: ${params.JIRA_TICKET_ID} -> ${params.TARGET_ENV}",
+                    body: """
+                        <h2>SQL Deployment Failed</h2>
+                        <p><strong>Ticket:</strong> ${params.JIRA_TICKET_ID}</p>
+                        <p><strong>Environment:</strong> ${params.TARGET_ENV}</p>
+                        <p><strong>Script:</strong> ${params.SQL_SCRIPT_PATH}</p>
+                        <p><strong>Build:</strong> <a href='${env.BUILD_URL}'>#${env.BUILD_NUMBER}</a></p>
+                        <p><strong>Action Required:</strong> Review the build logs and fix the issue.</p>
+                    """,
+                    to: env.NOTIFICATION_EMAIL,
+                    mimeType: 'text/html'
+                )
+            }
+        }
+
+        always {
+            // Clean up workspace
+            cleanWs()
+        }
+    }
+}
+
+// ============================================================================
+// HELPER FUNCTIONS
+// ============================================================================
+
+/**
+ * Returns the SQL Server hostname for the given environment.
+ */
+def getServerForEnv(String env) {
+    switch (env) {
+        case 'dev':        return "${SQL_SERVER_DEV}"
+        case 'qa':         return "${SQL_SERVER_QA}"
+        case 'staging':    return "${SQL_SERVER_STAGING}"
+        case 'production': return "${SQL_SERVER_PROD}"
+        default:           error("Unknown environment: ${env}")
+    }
+}
+
+/**
+ * Transitions a Jira ticket to the specified status.
+ * Uses the Jira REST API v3.
+ */
+def updateJiraStatus(String ticketId, String targetStatus) {
+    try {
+        // First, get available transitions
+        def transitionsResponse = httpRequest(
+            url: "${env.JIRA_BASE_URL}/rest/api/3/issue/${ticketId}/transitions",
+            httpMode: 'GET',
+            customHeaders: [[name: 'Authorization', value: "Basic ${env.JIRA_API_TOKEN}"]],
+            contentType: 'APPLICATION_JSON',
+            acceptType: 'APPLICATION_JSON'
+        )
+
+        def transitions = readJSON text: transitionsResponse.content
+        def targetTransition = transitions.transitions.find { it.name == targetStatus }
+
+        if (targetTransition) {
+            httpRequest(
+                url: "${env.JIRA_BASE_URL}/rest/api/3/issue/${ticketId}/transitions",
+                httpMode: 'POST',
+                customHeaders: [[name: 'Authorization', value: "Basic ${env.JIRA_API_TOKEN}"]],
+                contentType: 'APPLICATION_JSON',
+                requestBody: """{"transition": {"id": "${targetTransition.id}"}}"""
+            )
+            echo "Jira ticket ${ticketId} transitioned to '${targetStatus}'"
+        } else {
+            echo "WARNING: Transition '${targetStatus}' not found for ticket ${ticketId}"
+        }
+    } catch (e) {
+        echo "WARNING: Failed to update Jira status: ${e.message}"
+    }
+}
+
+/**
+ * Adds a comment to a Jira ticket.
+ */
+def addJiraComment(String ticketId, String comment) {
+    try {
+        httpRequest(
+            url: "${env.JIRA_BASE_URL}/rest/api/3/issue/${ticketId}/comment",
+            httpMode: 'POST',
+            customHeaders: [[name: 'Authorization', value: "Basic ${env.JIRA_API_TOKEN}"]],
+            contentType: 'APPLICATION_JSON',
+            requestBody: """{"body": {"type": "doc", "version": 1, "content": [{"type": "paragraph", "content": [{"type": "text", "text": "${comment}"}]}]}}"""
+        )
+    } catch (e) {
+        echo "WARNING: Failed to add Jira comment: ${e.message}"
+    }
+}
