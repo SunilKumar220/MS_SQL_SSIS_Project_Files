@@ -1,0 +1,493 @@
+{
+  "name": "SQL Deployment Workflow",
+  "description": "Jira workflow for managing SQL script deployment requests through CI/CD pipeline with Jenkins integration.",
+  "issueType": "SQL Deployment Request",
+  "statuses": [
+    {
+      "name": "Open",
+      "category": "To Do",
+      "description": "Deployment request submitted by the developer/DBA. Awaiting peer review."
+    },
+    {
+      "name": "In Review",
+      "category": "In Progress",
+      "description": "SQL script is being reviewed by a peer. Reviewer checks for correctness, performance, and security."
+    },
+    {
+      "name": "DBA Approval",
+      "category": "In Progress",
+      "description": "Peer review passed. Awaiting DBA or Tech Lead approval."
+    },
+    {
+      "name": "CAB Approval",
+      "category": "In Progress",
+      "description": "DBA approved. Awaiting Change Advisory Board sign-off (required for Production only)."
+    },
+    {
+      "name": "Approved",
+      "category": "In Progress",
+      "description": "All approvals obtained. Ready for automated deployment via Jenkins."
+    },
+    {
+      "name": "Deploying",
+      "category": "In Progress",
+      "description": "Jenkins pipeline is actively executing the SQL script on the target environment."
+    },
+    {
+      "name": "Deployed",
+      "category": "Done",
+      "description": "Deployment completed successfully. Post-deployment validation passed."
+    },
+    {
+      "name": "Failed",
+      "category": "To Do",
+      "description": "Deployment failed. Requires developer attention to fix and resubmit."
+    },
+    {
+      "name": "Rolled Back",
+      "category": "To Do",
+      "description": "Deployment was rolled back due to validation failures or errors."
+    },
+    {
+      "name": "Closed",
+      "category": "Done",
+      "description": "Deployment verified and ticket closed. No further action required."
+    }
+  ],
+  "transitions": [
+    {
+      "name": "Submit for Review",
+      "from": "Open",
+      "to": "In Review",
+      "validators": [
+        {
+          "type": "FieldRequired",
+          "fields": ["SQL_Script_Path", "Target_Environment", "Description"]
+        },
+        {
+          "type": "PermissionValidator",
+          "permission": "project.developer"
+        }
+      ],
+      "conditions": [],
+      "postFunctions": [
+        {
+          "type": "AssignToReviewer",
+          "description": "Auto-assign to the configured peer reviewer for the project."
+        },
+        {
+          "type": "SendNotification",
+          "recipients": ["reviewer"],
+          "template": "review_requested"
+        }
+      ]
+    },
+    {
+      "name": "Approve Review",
+      "from": "In Review",
+      "to": "DBA Approval",
+      "validators": [
+        {
+          "type": "UserIsAssignee",
+          "description": "Only the assigned reviewer can approve."
+        }
+      ],
+      "conditions": [],
+      "postFunctions": [
+        {
+          "type": "AssignToRole",
+          "role": "DBA_Team",
+          "description": "Assign to a member of the DBA team for approval."
+        },
+        {
+          "type": "SendNotification",
+          "recipients": ["dba_team"],
+          "template": "dba_approval_requested"
+        }
+      ]
+    },
+    {
+      "name": "Reject Review",
+      "from": "In Review",
+      "to": "Open",
+      "validators": [
+        {
+          "type": "UserIsAssignee"
+        },
+        {
+          "type": "FieldRequired",
+          "fields": ["Comment"],
+          "description": "Reviewer must provide a reason for rejection."
+        }
+      ],
+      "postFunctions": [
+        {
+          "type": "AssignToReporter",
+          "description": "Re-assign back to the original requester for fixes."
+        },
+        {
+          "type": "SendNotification",
+          "recipients": ["reporter"],
+          "template": "review_rejected"
+        }
+      ]
+    },
+    {
+      "name": "DBA Approve",
+      "from": "DBA Approval",
+      "to": "CAB Approval",
+      "validators": [
+        {
+          "type": "UserInRole",
+          "role": "DBA_Team"
+        }
+      ],
+      "conditions": [
+        {
+          "type": "FieldEquals",
+          "field": "Target_Environment",
+          "value": "production",
+          "description": "CAB approval only required for Production deployments."
+        }
+      ],
+      "postFunctions": [
+        {
+          "type": "SendNotification",
+          "recipients": ["cab_board"],
+          "template": "cab_approval_requested"
+        }
+      ]
+    },
+    {
+      "name": "DBA Approve (Non-Prod)",
+      "from": "DBA Approval",
+      "to": "Approved",
+      "validators": [
+        {
+          "type": "UserInRole",
+          "role": "DBA_Team"
+        }
+      ],
+      "conditions": [
+        {
+          "type": "FieldNotEquals",
+          "field": "Target_Environment",
+          "value": "production",
+          "description": "Non-production deployments skip CAB approval."
+        }
+      ],
+      "postFunctions": [
+        {
+          "type": "TriggerWebhook",
+          "webhook": "jenkins_deploy_trigger",
+          "description": "Fires webhook to Jenkins to start deployment pipeline."
+        }
+      ]
+    },
+    {
+      "name": "DBA Reject",
+      "from": "DBA Approval",
+      "to": "Open",
+      "validators": [
+        {
+          "type": "UserInRole",
+          "role": "DBA_Team"
+        },
+        {
+          "type": "FieldRequired",
+          "fields": ["Comment"]
+        }
+      ],
+      "postFunctions": [
+        {
+          "type": "AssignToReporter"
+        },
+        {
+          "type": "SendNotification",
+          "recipients": ["reporter"],
+          "template": "dba_rejected"
+        }
+      ]
+    },
+    {
+      "name": "CAB Approve",
+      "from": "CAB Approval",
+      "to": "Approved",
+      "validators": [
+        {
+          "type": "UserInRole",
+          "role": "CAB_Board"
+        }
+      ],
+      "postFunctions": [
+        {
+          "type": "TriggerWebhook",
+          "webhook": "jenkins_deploy_trigger",
+          "description": "Fires webhook to Jenkins to start deployment pipeline."
+        }
+      ]
+    },
+    {
+      "name": "CAB Reject",
+      "from": "CAB Approval",
+      "to": "Open",
+      "validators": [
+        {
+          "type": "UserInRole",
+          "role": "CAB_Board"
+        },
+        {
+          "type": "FieldRequired",
+          "fields": ["Comment"]
+        }
+      ],
+      "postFunctions": [
+        {
+          "type": "AssignToReporter"
+        },
+        {
+          "type": "SendNotification",
+          "recipients": ["reporter"],
+          "template": "cab_rejected"
+        }
+      ]
+    },
+    {
+      "name": "Start Deployment",
+      "from": "Approved",
+      "to": "Deploying",
+      "validators": [],
+      "conditions": [
+        {
+          "type": "AutomatedTransition",
+          "description": "Triggered automatically by Jenkins webhook callback."
+        }
+      ],
+      "postFunctions": [
+        {
+          "type": "SendNotification",
+          "recipients": ["reporter", "assignee", "watchers"],
+          "template": "deployment_started"
+        }
+      ]
+    },
+    {
+      "name": "Deployment Succeeded",
+      "from": "Deploying",
+      "to": "Deployed",
+      "validators": [],
+      "conditions": [
+        {
+          "type": "AutomatedTransition",
+          "description": "Triggered automatically by Jenkins on successful deployment."
+        }
+      ],
+      "postFunctions": [
+        {
+          "type": "SendNotification",
+          "recipients": ["reporter", "assignee", "dba_team", "watchers"],
+          "template": "deployment_success"
+        }
+      ]
+    },
+    {
+      "name": "Deployment Failed",
+      "from": "Deploying",
+      "to": "Failed",
+      "validators": [],
+      "conditions": [
+        {
+          "type": "AutomatedTransition",
+          "description": "Triggered automatically by Jenkins on failed deployment."
+        }
+      ],
+      "postFunctions": [
+        {
+          "type": "AssignToReporter",
+          "description": "Re-assign to the developer for remediation."
+        },
+        {
+          "type": "SendNotification",
+          "recipients": ["reporter", "dba_team"],
+          "template": "deployment_failed"
+        }
+      ]
+    },
+    {
+      "name": "Rollback Executed",
+      "from": "Deploying",
+      "to": "Rolled Back",
+      "validators": [],
+      "conditions": [
+        {
+          "type": "AutomatedTransition"
+        }
+      ],
+      "postFunctions": [
+        {
+          "type": "AssignToReporter"
+        },
+        {
+          "type": "SendNotification",
+          "recipients": ["reporter", "dba_team"],
+          "template": "deployment_rolled_back"
+        }
+      ]
+    },
+    {
+      "name": "Resubmit",
+      "from": "Failed",
+      "to": "Open",
+      "validators": [
+        {
+          "type": "FieldRequired",
+          "fields": ["Comment"],
+          "description": "Developer must describe what was fixed before resubmitting."
+        }
+      ],
+      "postFunctions": []
+    },
+    {
+      "name": "Resubmit After Rollback",
+      "from": "Rolled Back",
+      "to": "Open",
+      "validators": [
+        {
+          "type": "FieldRequired",
+          "fields": ["Comment"]
+        }
+      ],
+      "postFunctions": []
+    },
+    {
+      "name": "Close Ticket",
+      "from": "Deployed",
+      "to": "Closed",
+      "validators": [
+        {
+          "type": "UserIsReporter",
+          "description": "Only the original requester or a project admin can close the ticket."
+        }
+      ],
+      "postFunctions": [
+        {
+          "type": "SendNotification",
+          "recipients": ["watchers"],
+          "template": "ticket_closed"
+        }
+      ]
+    },
+    {
+      "name": "Auto-Close",
+      "from": "Deployed",
+      "to": "Closed",
+      "validators": [],
+      "conditions": [
+        {
+          "type": "TimerCondition",
+          "days": 7,
+          "description": "Auto-close after 7 days if no issues reported."
+        }
+      ],
+      "postFunctions": []
+    }
+  ],
+  "customFields": [
+    {
+      "name": "SQL_Script_Path",
+      "type": "text",
+      "required": true,
+      "description": "Relative path to the SQL script in the Git repository."
+    },
+    {
+      "name": "Target_Environment",
+      "type": "select",
+      "options": ["dev", "qa", "staging", "production"],
+      "required": true,
+      "description": "The target SQL Server environment for deployment."
+    },
+    {
+      "name": "Git_Branch",
+      "type": "text",
+      "required": true,
+      "description": "Git branch or tag containing the SQL script."
+    },
+    {
+      "name": "Rollback_Script_Path",
+      "type": "text",
+      "required": false,
+      "description": "Relative path to the rollback script (recommended for production)."
+    },
+    {
+      "name": "Change_Type",
+      "type": "select",
+      "options": ["DDL", "DML", "Stored Procedure", "Migration", "Data Fix", "Other"],
+      "required": true,
+      "description": "Type of SQL change being deployed."
+    },
+    {
+      "name": "Jenkins_Build_URL",
+      "type": "url",
+      "required": false,
+      "description": "Auto-populated by Jenkins with the build URL after deployment."
+    },
+    {
+      "name": "Deployment_Status",
+      "type": "select",
+      "options": ["Pending", "Success", "Failed", "Rolled Back"],
+      "required": false,
+      "description": "Auto-populated by Jenkins with the deployment result."
+    },
+    {
+      "name": "Backup_Reference",
+      "type": "text",
+      "required": false,
+      "description": "Auto-populated by Jenkins with the pre-deployment backup filename."
+    }
+  ],
+  "screens": {
+    "create": {
+      "fields": [
+        "Summary", "Description", "SQL_Script_Path", "Target_Environment",
+        "Git_Branch", "Rollback_Script_Path", "Change_Type", "Attachment"
+      ]
+    },
+    "view": {
+      "fields": [
+        "Summary", "Description", "Status", "Assignee", "Reporter",
+        "SQL_Script_Path", "Target_Environment", "Git_Branch",
+        "Rollback_Script_Path", "Change_Type", "Jenkins_Build_URL",
+        "Deployment_Status", "Backup_Reference"
+      ]
+    },
+    "transition": {
+      "fields": ["Comment"]
+    }
+  },
+  "automationRules": [
+    {
+      "name": "Auto-assign reviewer on ticket creation",
+      "trigger": "Issue Created",
+      "condition": "Issue Type = SQL Deployment Request",
+      "action": "Assign to project lead or configured reviewer rotation list"
+    },
+    {
+      "name": "Remind reviewer after 24 hours",
+      "trigger": "Scheduled (daily)",
+      "condition": "Status = 'In Review' AND Updated < -24h",
+      "action": "Send reminder notification to assignee"
+    },
+    {
+      "name": "Escalate stale DBA approvals",
+      "trigger": "Scheduled (daily)",
+      "condition": "Status = 'DBA Approval' AND Updated < -48h",
+      "action": "Send escalation notification to DBA team lead"
+    },
+    {
+      "name": "Auto-close deployed tickets after 7 days",
+      "trigger": "Scheduled (daily)",
+      "condition": "Status = 'Deployed' AND Updated < -7d",
+      "action": "Transition to 'Closed'"
+    }
+  ]
+}
